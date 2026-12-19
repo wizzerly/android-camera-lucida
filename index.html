@@ -55,9 +55,33 @@
       max-width: none;
     }
 
-    #status-msg {
+    #start-cam-wrap {
       position: fixed;
       top: 50%;
+      left: 50%;
+      transform: translate(-50%, -50%);
+      z-index: 15;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 10px;
+    }
+
+    #start-cam-btn {
+      padding: 14px 26px;
+      border-radius: 999px;
+      border: 1px solid rgba(255, 255, 255, 0.3);
+      background: #2563eb;
+      color: #fff;
+      font-size: 16px;
+      font-weight: 700;
+      cursor: pointer;
+      box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
+    }
+
+    #status-msg {
+      position: fixed;
+      top: 38%;
       left: 50%;
       transform: translate(-50%, -50%);
       z-index: 20;
@@ -233,6 +257,10 @@
     <canvas id="overlay-canvas"></canvas>
   </div>
 
+  <div id="start-cam-wrap">
+    <button id="start-cam-btn">📷 Start Camera</button>
+  </div>
+
   <div id="status-msg"></div>
 
   <div class="top-bar">
@@ -278,6 +306,8 @@
     const canvas = document.getElementById('overlay-canvas');
     const ctx = canvas.getContext('2d', { willReadFrequently: true });
     const statusMsg = document.getElementById('status-msg');
+    const startCamWrap = document.getElementById('start-cam-wrap');
+    const startCamBtn = document.getElementById('start-cam-btn');
 
     const fileInput = document.getElementById('file-input');
     const loadBtn = document.getElementById('load-btn');
@@ -328,19 +358,385 @@
       }
     }
 
-    // 1. Start Rear Camera
-    async function startCamera() {
+    // 1. Start Rear Camera (with progressive fallbacks)
+    async function startCamera(isManual = false) {
       if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
         showStatus('Camera unavailable. Make sure this page is opened over HTTPS.');
         return;
       }
+
+      // Stop any existing stream first
+      if (video.srcObject) {
+        video.srcObject.getTracks().forEach((t) => t.stop());
+      }
+
+      const attempts = [
+        { video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } }, audio: false },
+        { video: { facingMode: 'environment' }, audio: false },
+        { video: true, audio: false }
+      ];
+
+      let stream = null;
+      let lastErr = null;
+
+      for (const constraints of attempts) {
+        try {
+          stream = await navigator.mediaDevices.getUserMedia(constraints);
+          break;
+        } catch (err) {
+          lastErr = err;
+        }
+      }
+
+      if (!stream) {
+        startCamWrap.style.display = 'flex';
+        if (isManual) {
+          showStatus('Camera error: ' + (lastErr ? lastErr.name : 'Permission denied'), 4000);
+        }
+        return;
+      }
+
+      video.srcObject = stream;
+      videoTrack = stream.getVideoTracks()[0];
+
       try {
-        const stream = await navigator.mediaDevices.getUserMedia({
-          video: {
-            facingMode: { ideal: 'environment' },
-            width: { ideal: 1920 },
-            height: { ideal: 1080 }
-          },
-          audio: false
-        });
-        video.srcObject
+        await video.play();
+        startCamWrap.style.display = 'none';
+        showStatus('');
+      } catch (playErr) {
+        // Autoplay blocked; keep Start Camera button visible
+        startCamWrap.style.display = 'flex';
+      }
+    }
+
+    startCamBtn.addEventListener('click', () => {
+      startCamera(true);
+      requestWakeLock();
+    });
+
+    // 2. Keep Screen Awake
+    async function requestWakeLock() {
+      if ('wakeLock' in navigator) {
+        try {
+          wakeLock = await navigator.wakeLock.request('screen');
+        } catch (_) {}
+      }
+    }
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') requestWakeLock();
+    });
+
+    // 3. Load Image & Precompute Sobel Edges
+    loadBtn.addEventListener('click', () => fileInput.click());
+
+    fileInput.addEventListener('change', (e) => {
+      const file = e.target.files[0];
+      if (!file) return;
+
+      const reader = new FileReader();
+      reader.onload = (ev) => {
+        const img = new Image();
+        img.onload = () => {
+          const maxDim = 1024;
+          let w = img.width;
+          let h = img.height;
+          if (w > maxDim || h > maxDim) {
+            const ratio = Math.min(maxDim / w, maxDim / h);
+            w = Math.round(w * ratio);
+            h = Math.round(h * ratio);
+          }
+
+          imgWidth = w;
+          imgHeight = h;
+          sourceCanvas.width = w;
+          sourceCanvas.height = h;
+          sourceCtx.drawImage(img, 0, 0, w, h);
+
+          canvas.width = w;
+          canvas.height = h;
+          canvas.style.display = 'block';
+
+          computeSobel();
+          renderOverlay();
+          resetTransform();
+        };
+        img.src = ev.target.result;
+      };
+      reader.readAsDataURL(file);
+      fileInput.value = '';
+    });
+
+    function computeSobel() {
+      const src = sourceCtx.getImageData(0, 0, imgWidth, imgHeight).data;
+      const gray = new Uint8Array(imgWidth * imgHeight);
+      for (let i = 0, j = 0; i < src.length; i += 4, j++) {
+        gray[j] = (src[i] * 77 + src[i + 1] * 150 + src[i + 2] * 29) >> 8;
+      }
+
+      edgeMagnitudes = new Uint16Array(imgWidth * imgHeight);
+      const w = imgWidth;
+      const h = imgHeight;
+
+      for (let y = 1; y < h - 1; y++) {
+        const row = y * w;
+        for (let x = 1; x < w - 1; x++) {
+          const tl = gray[row - w + x - 1];
+          const t  = gray[row - w + x];
+          const tr = gray[row - w + x + 1];
+          const l  = gray[row + x - 1];
+          const r  = gray[row + x + 1];
+          const bl = gray[row + w + x - 1];
+          const b  = gray[row + w + x];
+          const br = gray[row + w + x + 1];
+
+          const gx = -tl - 2 * l - bl + tr + 2 * r + br;
+          const gy = -tl - 2 * t - tr + bl + 2 * b + br;
+          edgeMagnitudes[row + x] = Math.min(255, Math.sqrt(gx * gx + gy * gy) * 0.5);
+        }
+      }
+    }
+
+    function renderOverlay() {
+      if (!imgWidth || !imgHeight) return;
+
+      stage.style.mixBlendMode = mode === 'multiply' ? 'multiply' : 'normal';
+
+      if (mode === 'original' || mode === 'multiply') {
+        ctx.clearRect(0, 0, imgWidth, imgHeight);
+        ctx.drawImage(sourceCanvas, 0, 0);
+        return;
+      }
+
+      const out = ctx.createImageData(imgWidth, imgHeight);
+      const data = out.data;
+      const thresh = parseInt(thresholdSlider.value, 10);
+      const len = edgeMagnitudes.length;
+
+      for (let i = 0, p = 0; i < len; i++, p += 4) {
+        const mag = edgeMagnitudes[i];
+        if (mag >= thresh) {
+          data[p] = 0;
+          data[p + 1] = 0;
+          data[p + 2] = 0;
+          data[p + 3] = Math.min(255, (mag - thresh) * 4 + 120);
+        } else {
+          data[p + 3] = 0;
+        }
+      }
+      ctx.putImageData(out, 0, 0);
+    }
+
+    // 4. Transform & Fit
+    function updateTransform() {
+      canvas.style.transform = `translate(-50%, -50%) translate(${posX}px, ${posY}px) rotate(${rotation}deg) scale(${scale})`;
+      canvas.style.opacity = opacitySlider.value / 100;
+    }
+
+    function resetTransform() {
+      if (!imgWidth || !imgHeight) return;
+      posX = 0;
+      posY = 0;
+      rotation = 0;
+      const fitW = (window.innerWidth * 0.85) / imgWidth;
+      const fitH = (window.innerHeight * 0.75) / imgHeight;
+      scale = Math.min(fitW, fitH);
+      updateTransform();
+    }
+
+    resetBtn.addEventListener('click', resetTransform);
+
+    // 5. UI Controls
+    modeBtns.forEach((btn) => {
+      btn.addEventListener('click', () => {
+        modeBtns.forEach((b) => b.classList.remove('active'));
+        btn.classList.add('active');
+        mode = btn.dataset.mode;
+        const isOutline = mode === 'black';
+        thresholdRow.style.opacity = isOutline ? '1' : '0.35';
+        thresholdSlider.disabled = !isOutline;
+        renderOverlay();
+      });
+    });
+
+    opacitySlider.addEventListener('input', () => {
+      opacityVal.textContent = opacitySlider.value + '%';
+      updateTransform();
+    });
+
+    thresholdSlider.addEventListener('input', () => {
+      thresholdVal.textContent = thresholdSlider.value;
+      renderOverlay();
+    });
+
+    lockBtn.addEventListener('click', () => {
+      locked = !locked;
+      document.body.classList.toggle('locked', locked);
+      lockBtn.textContent = locked ? '🔒' : '🔓';
+    });
+
+    toggleUiBtn.addEventListener('click', () => {
+      const collapsed = controls.classList.toggle('collapsed');
+      toggleUiBtn.textContent = collapsed ? '⌃' : '⌄';
+    });
+
+    fsBtn.addEventListener('click', async () => {
+      try {
+        if (!document.fullscreenElement) {
+          await document.documentElement.requestFullscreen();
+        } else {
+          await document.exitFullscreen();
+        }
+      } catch (_) {}
+    });
+
+    document.addEventListener('fullscreenchange', () => {
+      fsBtn.classList.toggle('active', !!document.fullscreenElement);
+    });
+
+    torchBtn.addEventListener('click', async () => {
+      if (!videoTrack) {
+        showStatus('Camera not ready yet.', 2500);
+        return;
+      }
+      try {
+        const nextState = !torchOn;
+        await videoTrack.applyConstraints({ advanced: [{ torch: nextState }] });
+        torchOn = nextState;
+        torchBtn.classList.toggle('active', torchOn);
+      } catch (_) {
+        torchOn = false;
+        torchBtn.classList.remove('active');
+        showStatus('Flashlight not supported in this browser—try opening in Chrome.', 3500);
+      }
+    });
+
+    // Quick Focus button
+    focusBtn.addEventListener('click', async () => {
+      if (!videoTrack) {
+        showStatus('Camera not ready yet.', 2000);
+        return;
+      }
+      focusBtn.classList.add('active');
+      setTimeout(() => focusBtn.classList.remove('active'), 350);
+
+      try {
+        const caps = typeof videoTrack.getCapabilities === 'function' ? videoTrack.getCapabilities() : {};
+        const modes = caps.focusMode || [];
+
+        if (modes.includes('continuous') && modes.includes('single-shot')) {
+          await videoTrack.applyConstraints({ advanced: [{ focusMode: 'continuous' }] });
+          setTimeout(async () => {
+            try {
+              await videoTrack.applyConstraints({ advanced: [{ focusMode: 'single-shot' }] });
+            } catch (_) {}
+          }, 150);
+        } else if (modes.includes('single-shot')) {
+          await videoTrack.applyConstraints({ advanced: [{ focusMode: 'single-shot' }] });
+        } else if (modes.includes('continuous')) {
+          await videoTrack.applyConstraints({ advanced: [{ focusMode: 'continuous' }] });
+        } else {
+          await videoTrack.applyConstraints({ advanced: [{ focusMode: 'single-shot' }] });
+        }
+      } catch (_) {
+        showStatus('Focus control not supported in this browser—try Chrome.', 3000);
+      }
+    });
+
+    // 6. Touch Gestures (1-finger drag, 2-finger pinch & rotate)
+    let lastTouch1 = null;
+    let lastDist = 0;
+    let lastAngle = 0;
+    let lastMid = null;
+
+    function getDist(t1, t2) {
+      return Math.hypot(t2.clientX - t1.clientX, t2.clientY - t1.clientY);
+    }
+
+    function getAngle(t1, t2) {
+      return Math.atan2(t2.clientY - t1.clientY, t2.clientX - t1.clientX) * (180 / Math.PI);
+    }
+
+    function getMid(t1, t2) {
+      return { x: (t1.clientX + t2.clientX) / 2, y: (t1.clientY + t2.clientY) / 2 };
+    }
+
+    stage.addEventListener('touchstart', (e) => {
+      if (locked) return;
+      if (e.touches.length === 1) {
+        lastTouch1 = { x: e.touches[0].clientX, y: e.touches[0].clientY };
+      } else if (e.touches.length === 2) {
+        lastDist = getDist(e.touches[0], e.touches[1]);
+        lastAngle = getAngle(e.touches[0], e.touches[1]);
+        lastMid = getMid(e.touches[0], e.touches[1]);
+      }
+    }, { passive: false });
+
+    stage.addEventListener('touchmove', (e) => {
+      if (locked) return;
+      e.preventDefault();
+
+      if (e.touches.length === 1 && lastTouch1) {
+        const dx = e.touches[0].clientX - lastTouch1.x;
+        const dy = e.touches[0].clientY - lastTouch1.y;
+        posX += dx;
+        posY += dy;
+        lastTouch1 = { x: e.touches[0].clientX, y: e.touches[0].clientY };
+        updateTransform();
+      } else if (e.touches.length === 2 && lastMid) {
+        const dist = getDist(e.touches[0], e.touches[1]);
+        const angle = getAngle(e.touches[0], e.touches[1]);
+        const mid = getMid(e.touches[0], e.touches[1]);
+
+        if (lastDist > 0) {
+          scale = Math.max(0.1, Math.min(10, scale * (dist / lastDist)));
+        }
+        rotation += angle - lastAngle;
+        posX += mid.x - lastMid.x;
+        posY += mid.y - lastMid.y;
+
+        lastDist = dist;
+        lastAngle = angle;
+        lastMid = mid;
+        updateTransform();
+      }
+    }, { passive: false });
+
+    stage.addEventListener('touchend', (e) => {
+      if (e.touches.length === 1) {
+        lastTouch1 = { x: e.touches[0].clientX, y: e.touches[0].clientY };
+        lastMid = null;
+      } else if (e.touches.length === 0) {
+        lastTouch1 = null;
+        lastMid = null;
+      }
+    });
+
+    // Desktop mouse fallback for testing
+    let dragging = false;
+    let lastMouse = null;
+    stage.addEventListener('mousedown', (e) => {
+      if (locked) return;
+      dragging = true;
+      lastMouse = { x: e.clientX, y: e.clientY };
+    });
+    window.addEventListener('mousemove', (e) => {
+      if (!dragging || locked) return;
+      posX += e.clientX - lastMouse.x;
+      posY += e.clientY - lastMouse.y;
+      lastMouse = { x: e.clientX, y: e.clientY };
+      updateTransform();
+    });
+    window.addEventListener('mouseup', () => { dragging = false; });
+    stage.addEventListener('wheel', (e) => {
+      if (locked) return;
+      e.preventDefault();
+      scale = Math.max(0.1, Math.min(10, scale * (e.deltaY < 0 ? 1.08 : 0.92)));
+      updateTransform();
+    }, { passive: false });
+
+    // Initialize
+    startCamera(false);
+    requestWakeLock();
+  </script>
+</body>
+</html>
